@@ -37,8 +37,9 @@ logger = logging.getLogger(__name__)
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = IMAGE_WIDTH
 
-# Threshold at which we say "this image is interesting" (any model, any detection)
-INTERESTING_THRESHOLD = 0.001
+# Threshold at which we say "this image is interesting"
+DETECTOR_INTERESTING_THRESHOLD = 0.001
+CLASSIFICATION_INTERESTING_THRESHOLD = 0.2
 
 # Minimum score for a detection to show up in the UI (bounding boxes)
 DETECTION_SCORE_MIN = 0.0003
@@ -368,11 +369,15 @@ def is_interesting(results: Dict[str, Any]) -> bool:
     """
     for model_name, det_list in results.items():
         if model_name not in DETECTOR_MODEL_NAMES:
-            continue
-        for det in det_list:
-            score = float(det.get("score", 0.0))
-            if score >= INTERESTING_THRESHOLD:
-                return True
+            for cls_pred in det_list:
+                score = float(cls_pred.get("score", 0.0))
+                if score >= CLASSIFICATION_INTERESTING_THRESHOLD:
+                    return True
+        else:
+            for det in det_list:
+                score = float(det.get("score", 0.0))
+                if score >= DETECTOR_INTERESTING_THRESHOLD:
+                    return True
     return False
 
 
