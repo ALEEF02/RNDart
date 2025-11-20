@@ -1,0 +1,8 @@
+# Ignore all files in /cache and its subdirectories
+/cache/**/*
+
+# Ignore all files in /image directory
+/images/*
+
+# Ignore all files in /data directory
+/data/*

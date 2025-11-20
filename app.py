@@ -1,0 +1,496 @@
+import json
+import logging
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Any, Tuple, List, Optional
+
+from flask import Flask, render_template, jsonify, send_from_directory
+import numpy as np
+from PIL import Image
+import torch
+from torchvision import transforms
+from torchvision.models import (
+    convnext_base,
+    ConvNeXt_Base_Weights,
+    maxvit_t,
+    MaxVit_T_Weights,
+)
+from torchvision.models.detection import (
+    fasterrcnn_resnet50_fpn,
+    FasterRCNN_ResNet50_FPN_Weights,
+)
+from ultralytics import YOLO
+import sqlite3
+
+# ---------------- Logging setup ----------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+# ---------------- Configuration ----------------
+
+IMAGE_WIDTH = 640
+IMAGE_HEIGHT = IMAGE_WIDTH
+
+# Threshold at which we say "this image is interesting" (any model, any detection)
+INTERESTING_THRESHOLD = 0.001
+
+# Minimum score for a detection to show up in the UI (bounding boxes)
+DETECTION_SCORE_MIN = 0.0003
+
+# How many detections per model to keep
+MAX_DETECTIONS_PER_MODEL = 3
+
+# How many top classifications per classifier to show
+MAX_CLASS_PREDICTIONS = 3
+
+# images/ and data/ will be bind-mounted from the host, but we ensure them here too
+BASE_DIR = Path(__file__).resolve().parent
+IMAGES_DIR = BASE_DIR / "images"
+DATA_DIR = BASE_DIR / "data"
+
+IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# SQLite DB lives inside data/
+DB_PATH = DATA_DIR / "data.db"
+
+# 0.0 = run as fast as hardware allows
+SLEEP_BETWEEN_IMAGES = 1.0
+
+# These are the models treated as DETECTORS for "interesting" logic
+DETECTOR_MODEL_NAMES = {"yolo11x", "fasterrcnn_resnet50_fpn"}
+
+app = Flask(__name__)
+
+# ---------------- Device & models ----------------
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+logger.info("Using device: %s", device)
+
+# --- Object detectors ---
+
+# YOLO11x (Ultralytics)
+# Downloads yolo11x.pt on first run, then uses cached weights under /root/.cache/ultralytics
+yolo_model = YOLO("yolo11x.pt")
+
+# Faster R-CNN ResNet50 FPN (torchvision)
+fr_weights = FasterRCNN_ResNet50_FPN_Weights.DEFAULT
+fr_model = fasterrcnn_resnet50_fpn(weights=fr_weights).to(device).eval()
+FR_CATEGORIES: List[str] = fr_weights.meta["categories"]
+
+# --- Image classifiers: ConvNeXt-Base + MaxViT-T ---
+
+cn_weights = ConvNeXt_Base_Weights.IMAGENET1K_V1
+cn_model = convnext_base(weights=cn_weights).to(device).eval()
+cn_transform = cn_weights.transforms()
+cn_categories: List[str] = cn_weights.meta["categories"]
+
+mv_weights = MaxVit_T_Weights.IMAGENET1K_V1
+mv_model = maxvit_t(weights=mv_weights).to(device).eval()
+mv_transform = mv_weights.transforms()
+mv_categories: List[str] = mv_weights.meta["categories"]
+
+CLASSIFIERS = {
+    "convnext_base": {
+        "model": cn_model,
+        "transform": cn_transform,
+        "labels": cn_categories,
+    },
+    "maxvit_t": {
+        "model": mv_model,
+        "transform": mv_transform,
+        "labels": mv_categories,
+    },
+}
+
+to_tensor = transforms.ToTensor()
+
+# ---------------- State for latest image ----------------
+
+latest_image_info: Optional[Dict[str, Any]] = None
+last_non_interesting_path: Optional[Path] = None
+latest_lock = threading.Lock()
+
+# ---------------- Database helpers ----------------
+
+
+def init_db() -> None:
+    """Create SQLite table for interesting images if it doesn't exist."""
+    # Ensure parent directory exists (extra safety, though we already did it above)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            results_json TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+    logger.info("Database initialized at %s", DB_PATH)
+
+
+def save_image_record(filename: str, results: Dict[str, Any]) -> None:
+    """Insert a new interesting image row."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO images (filename, created_at, results_json) VALUES (?, ?, ?)",
+        (filename, datetime.utcnow().isoformat(), json.dumps(results)),
+    )
+    conn.commit()
+    conn.close()
+    logger.info("Recorded interesting image in DB: %s", filename)
+
+
+def get_latest_and_gallery(
+    limit: int = 30,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Return (latest_interesting_image, gallery_list_of_recent_interesting_images).
+    All entries are "interesting" by construction.
+    """
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, filename, created_at, results_json FROM images "
+        "ORDER BY id DESC LIMIT ?",
+        (limit,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+
+    gallery: List[Dict[str, Any]] = []
+    for row in rows:
+        gallery.append(
+            {
+                "id": row[0],
+                "filename": row[1],
+                "created_at": row[2],
+                "results": json.loads(row[3]),
+            }
+        )
+
+    latest: Optional[Dict[str, Any]] = gallery[0] if gallery else None
+    return latest, gallery
+
+
+# ---------------- Image generation & analysis ----------------
+
+
+def generate_true_random_image() -> Path:
+    """
+    Generate a 1000x1000 RGB image using bytes from /dev/urandom
+    (an OS-level cryptographically secure random source).
+    """
+    num_bytes = IMAGE_WIDTH * IMAGE_HEIGHT * 3
+    with open("/dev/urandom", "rb") as f:
+        data = f.read(num_bytes)
+
+    arr = np.frombuffer(data, dtype=np.uint8)
+    arr = arr.reshape((IMAGE_HEIGHT, IMAGE_WIDTH, 3))
+
+    img = Image.fromarray(arr, mode="RGB")
+    filename = f"random_{int(time.time() * 1000)}.png"
+    filepath = IMAGES_DIR / filename
+    img.save(filepath, format="PNG", compress_level=0)
+    return filepath
+
+
+def extract_yolo_detections(yolo_result) -> List[Dict[str, Any]]:
+    """
+    Convert Ultralytics YOLO detection output to our JSON-friendly format
+    with normalized [0,1] box coordinates.
+    """
+    if yolo_result.boxes is None or len(yolo_result.boxes) == 0:
+        return []
+
+    boxes = yolo_result.boxes
+
+    conf = boxes.conf.detach().cpu().numpy()  # [N]
+    cls = boxes.cls.detach().cpu().numpy().astype(int)  # [N]
+    xyxyn = boxes.xyxyn.detach().cpu().numpy()  # [N, 4]
+
+    sorted_indices = np.argsort(-conf)
+
+    detections: List[Dict[str, Any]] = []
+    for idx in sorted_indices[:MAX_DETECTIONS_PER_MODEL]:
+        score = float(conf[idx])
+        if score < DETECTION_SCORE_MIN:
+            continue
+
+        label_idx = int(cls[idx])
+        label_name = str(yolo_result.names.get(label_idx, f"class_{label_idx}"))
+
+        x_min, y_min, x_max, y_max = xyxyn[idx].tolist()
+        detections.append(
+            {
+                "label": label_name,
+                "score": score,
+                "box": {
+                    "x_min": float(x_min),
+                    "y_min": float(y_min),
+                    "x_max": float(x_max),
+                    "y_max": float(y_max),
+                },
+            }
+        )
+
+    return detections
+
+
+def extract_frcnn_detections(
+    out: Dict[str, torch.Tensor], width: int, height: int
+) -> List[Dict[str, Any]]:
+    """
+    Convert Faster R-CNN output to our JSON-friendly format with normalized boxes.
+    """
+    scores = out["scores"].detach().cpu()
+    boxes = out["boxes"].detach().cpu()
+    labels = out["labels"].detach().cpu()
+
+    sorted_indices = scores.argsort(descending=True)
+
+    detections: List[Dict[str, Any]] = []
+    for idx in sorted_indices[:MAX_DETECTIONS_PER_MODEL]:
+        score = float(scores[idx])
+        if score < DETECTION_SCORE_MIN:
+            continue
+
+        label_idx = int(labels[idx])
+        label_name = (
+            FR_CATEGORIES[label_idx]
+            if 0 <= label_idx < len(FR_CATEGORIES)
+            else f"class_{label_idx}"
+        )
+
+        x_min, y_min, x_max, y_max = boxes[idx].tolist()
+        detections.append(
+            {
+                "label": label_name,
+                "score": score,
+                "box": {
+                    "x_min": x_min / width,
+                    "y_min": y_min / height,
+                    "x_max": x_max / width,
+                    "y_max": y_max / height,
+                },
+            }
+        )
+
+    return detections
+
+
+def classify_image(img: Image.Image) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Run all classification models on the given PIL image and return:
+    {
+      "convnext_base": [ {label, score}, ... ],
+      "maxvit_t": [ {label, score}, ... ],
+    }
+    """
+    results: Dict[str, List[Dict[str, Any]]] = {}
+
+    for name, cfg in CLASSIFIERS.items():
+        model = cfg["model"]
+        transform = cfg["transform"]
+        labels = cfg["labels"]
+
+        input_tensor = transform(img).unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            logits = model(input_tensor)
+            probs = torch.softmax(logits, dim=1)[0]
+
+        topk = torch.topk(probs, k=MAX_CLASS_PREDICTIONS)
+        indices = topk.indices.detach().cpu().numpy().tolist()
+        scores = topk.values.detach().cpu().numpy().tolist()
+
+        preds: List[Dict[str, Any]] = []
+        for idx, score in zip(indices, scores):
+            label = labels[idx] if 0 <= idx < len(labels) else f"class_{idx}"
+            preds.append({"label": label, "score": float(score)})
+
+        results[name] = preds
+
+    return results
+
+
+def analyze_image(path: Path) -> Dict[str, Any]:
+    """
+    Run detection and classification on the image, returning:
+    {
+      "yolo11x": [...detections with boxes...],
+      "fasterrcnn_resnet50_fpn": [...detections with boxes...],
+      "convnext_base": [...top-3 classes...],
+      "maxvit_t": [...top-3 classes...]
+    }
+    """
+    img = Image.open(path).convert("RGB")
+    width, height = img.size
+
+    with torch.no_grad():
+        yolo_result = yolo_model(img, verbose=False)[0]
+        fr_out = fr_model([to_tensor(img).to(device)])[0]
+
+    detector_results = {
+        "yolo11x": extract_yolo_detections(yolo_result),
+        "fasterrcnn_resnet50_fpn": extract_frcnn_detections(fr_out, width, height),
+    }
+
+    classifier_results = classify_image(img)
+
+    combined: Dict[str, Any] = {}
+    combined.update(detector_results)
+    combined.update(classifier_results)
+    return combined
+
+
+def is_interesting(results: Dict[str, Any]) -> bool:
+    """
+    Return True if any *detector* is highly confident about any detection.
+
+    We only use detector models (yolo11x, fasterrcnn_resnet50_fpn) to decide
+    whether an image is 'interesting' to save. Classifiers always produce
+    high-confidence top-1 predictions, even on noise.
+    """
+    for model_name, det_list in results.items():
+        if model_name not in DETECTOR_MODEL_NAMES:
+            continue
+        for det in det_list:
+            score = float(det.get("score", 0.0))
+            if score >= INTERESTING_THRESHOLD:
+                return True
+    return False
+
+
+# ---------------- Background worker ----------------
+
+
+def worker_loop() -> None:
+    """
+    Infinite loop that generates and analyzes images as fast as possible.
+    Saves only 'interesting' ones permanently, but always keeps the latest
+    generated image (even if uninteresting) available to the frontend.
+    Also logs FULL results for every image to stdout/stderr (Docker logs).
+    """
+    global latest_image_info, last_non_interesting_path
+
+    logger.info("Background worker started.")
+    while True:
+        try:
+            path = generate_true_random_image()
+            created_at = datetime.utcnow().isoformat()
+            results = analyze_image(path)
+            interesting = is_interesting(results)
+
+            # Log full result for debugging
+            log_payload = {
+                "filename": path.name,
+                "created_at": created_at,
+                "interesting": interesting,
+                "results": results,
+            }
+            logger.info("IMAGE_RESULT %s", json.dumps(log_payload))
+
+            info = {
+                "filename": path.name,
+                "created_at": created_at,
+                "results": results,
+                "interesting": interesting,
+            }
+
+            with latest_lock:
+                latest_image_info = info
+
+            if interesting:
+                save_image_record(path.name, results)
+                logger.info("Saved interesting image: %s", path.name)
+            else:
+                # Keep only the most recent non-interesting image on disk
+                if last_non_interesting_path and last_non_interesting_path.exists():
+                    try:
+                        last_non_interesting_path.unlink()
+                        logger.debug(
+                            "Deleted previous non-interesting image: %s",
+                            last_non_interesting_path.name,
+                        )
+                    except OSError as e:
+                        logger.warning(
+                            "Failed to delete previous non-interesting image %s: %s",
+                            last_non_interesting_path,
+                            e,
+                        )
+                last_non_interesting_path = path
+
+            if SLEEP_BETWEEN_IMAGES > 0:
+                time.sleep(SLEEP_BETWEEN_IMAGES)
+        except Exception as e:
+            logger.exception("Worker error: %s", e)
+            time.sleep(1.0)
+
+
+# ---------------- HTTP routes ----------------
+
+
+@app.route("/")
+def index():
+    """Serve the main page."""
+    return render_template("index.html")
+
+
+@app.route("/api/state")
+def api_state():
+    """
+    JSON API consumed by the frontend.
+    Returns:
+      {
+        "latest_interesting": { id, filename, created_at, results } | null,
+        "gallery": [ ... ],
+        "latest_generated": { filename, created_at, results, interesting } | null
+      }
+    """
+    latest_interesting, gallery = get_latest_and_gallery()
+
+    with latest_lock:
+        latest_generated = latest_image_info
+
+    return jsonify(
+        {
+            "latest_interesting": latest_interesting,
+            "gallery": gallery,
+            "latest_generated": latest_generated,
+        }
+    )
+
+
+@app.route("/images/<path:filename>")
+def serve_image(filename: str):
+    """Serve saved images from the images/ folder."""
+    return send_from_directory(IMAGES_DIR, filename)
+
+
+def start_worker_thread() -> None:
+    """Start the background worker in a daemon thread."""
+    t = threading.Thread(target=worker_loop, daemon=True)
+    t.start()
+
+
+# ---------------- Entrypoint ----------------
+
+if __name__ == "__main__":
+    init_db()
+    start_worker_thread()
+    app.run(host="0.0.0.0", port=8000, debug=False)
