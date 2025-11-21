@@ -11,7 +11,11 @@
 <div class="page">
     <header class="header">
         <h1>RNDart</h1>
-        <p>True random 1000×1000 images, scanned by neural nets for ghosts in the noise.</p>
+        <p>True random 640×640 images, scanned by neural nets for ghosts in the noise.</p>
+        <nav class="nav">
+            <a href="/" class="active">High-res</a>
+            <a href="/lowres">Low-res</a>
+        </nav>
     </header>
 
     <main class="main">
@@ -57,8 +61,8 @@
 
     <footer class="footer">
         <span>
-            Backend continuously generates 1000×1000 pixels from /dev/urandom,
-            runs object detectors on them, and pins the ones it finds suspicious.
+            Backend continuously generates 640×640 pixels from /dev/urandom,
+            runs object detectors and classifiers on them, and pins the ones it finds suspicious.
         </span>
     </footer>
 </div>

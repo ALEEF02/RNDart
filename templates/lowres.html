@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <title>RNDart · Low-res</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+    <script src="{{ url_for('static', filename='low.js') }}" defer></script>
+</head>
+<body>
+<div class="page">
+    <header class="header">
+        <h1>RNDart · Low-res</h1>
+        <p>True random 64×64 images, upscaled and scanned by neural nets for ghosts in the noise.</p>
+        <nav class="nav">
+            <a href="/">High-res</a>
+            <a href="/lowres" class="active">Low-res</a>
+        </nav>
+    </header>
+
+    <main class="main">
+        <!-- Featured interesting image -->
+        <section class="current" id="interesting-section">
+            <div class="current-image-wrapper">
+                <div class="image-layer">
+                    <img id="interesting-image" alt="Latest interesting low-res image" />
+                    <div id="interesting-overlays" class="image-overlays"></div>
+                </div>
+            </div>
+            <div class="current-info">
+                <h2 id="interesting-title">Waiting for the first interesting image…</h2>
+                <p id="interesting-meta"></p>
+                <div id="interesting-predictions"></div>
+            </div>
+        </section>
+
+        <!-- Gallery of interesting images -->
+        <section class="gallery">
+            <div class="gallery-header">
+                <h2>Interesting low-res images</h2>
+                <span id="gallery-count"></span>
+            </div>
+            <div id="gallery-grid" class="gallery-grid"></div>
+        </section>
+
+        <!-- Latest generated image (interesting or not) -->
+        <section class="current" id="latest-section">
+            <div class="current-image-wrapper">
+                <div class="image-layer">
+                    <img id="latest-image" alt="Latest generated low-res image" />
+                    <div id="latest-overlays" class="image-overlays"></div>
+                </div>
+            </div>
+            <div class="current-info">
+                <h2 id="latest-title">Latest generated low-res image</h2>
+                <p id="latest-meta"></p>
+                <div id="latest-predictions"></div>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <span>
+            Backend continuously generates 64×64 pixels from /dev/urandom,
+            runs the same detectors and classifiers, and pins the ones it finds suspicious.
+        </span>
+    </footer>
+</div>
+</body>
+</html>

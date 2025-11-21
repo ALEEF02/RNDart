@@ -40,6 +40,33 @@ body {
     gap: 1.5rem;
 }
 
+.nav {
+    margin-top: 0.5rem;
+    display: flex;
+    gap: 0.5rem;
+}
+
+.nav a {
+    font-size: 0.8rem;
+    color: #a0a0b0;
+    text-decoration: none;
+    padding: 0.15rem 0.6rem;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.nav a:hover {
+    color: #ffffff;
+    border-color: #4c5cff;
+}
+
+.nav a.active {
+    background: #4c5cff22;
+    border-color: #4c5cff;
+    color: #ffffff;
+}
+
 .current {
     display: grid;
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);

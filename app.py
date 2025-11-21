@@ -34,12 +34,12 @@ logger = logging.getLogger(__name__)
 
 # ---------------- Configuration ----------------
 
-IMAGE_WIDTH = 640
-IMAGE_HEIGHT = IMAGE_WIDTH
+HIGH_IMAGE_SIZE = 640
+LOW_IMAGE_SIZE = 64  # low-res stream
 
 # Threshold at which we say "this image is interesting"
-DETECTOR_INTERESTING_THRESHOLD = 0.001
-CLASSIFICATION_INTERESTING_THRESHOLD = 0.2
+DETECTOR_INTERESTING_THRESHOLD = 0.50
+CLASSIFICATION_INTERESTING_THRESHOLD = 0.9
 
 # Minimum score for a detection to show up in the UI (bounding boxes)
 DETECTION_SCORE_MIN = 0.0003
@@ -50,12 +50,16 @@ MAX_DETECTIONS_PER_MODEL = 3
 # How many top classifications per classifier to show
 MAX_CLASS_PREDICTIONS = 3
 
-# images/ and data/ will be bind-mounted from the host, but we ensure them here too
+# Base dirs (will be bind-mounted from host, but we ensure them here)
 BASE_DIR = Path(__file__).resolve().parent
 IMAGES_DIR = BASE_DIR / "images"
 DATA_DIR = BASE_DIR / "data"
 
-IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+IMAGES_DIR_HIGH = IMAGES_DIR / "high"
+IMAGES_DIR_LOW = IMAGES_DIR / "low"
+
+IMAGES_DIR_HIGH.mkdir(parents=True, exist_ok=True)
+IMAGES_DIR_LOW.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 # SQLite DB lives inside data/
@@ -76,8 +80,7 @@ logger.info("Using device: %s", device)
 
 # --- Object detectors ---
 
-# YOLO11x (Ultralytics)
-# Downloads yolo11x.pt on first run, then uses cached weights under /root/.cache/ultralytics
+# YOLO11x (Ultralytics) – downloads yolo11x.pt on first run into /root/.cache/ultralytics
 yolo_model = YOLO("yolo11x.pt")
 
 # Faster R-CNN ResNet50 FPN (torchvision)
@@ -112,25 +115,30 @@ CLASSIFIERS = {
 
 to_tensor = transforms.ToTensor()
 
-# ---------------- State for latest image ----------------
+# ---------------- State for latest images ----------------
 
-latest_image_info: Optional[Dict[str, Any]] = None
-last_non_interesting_path: Optional[Path] = None
-latest_lock = threading.Lock()
+latest_image_info_high: Optional[Dict[str, Any]] = None
+latest_image_info_low: Optional[Dict[str, Any]] = None
+
+last_non_interesting_path_high: Optional[Path] = None
+last_non_interesting_path_low: Optional[Path] = None
+
+latest_lock_high = threading.Lock()
+latest_lock_low = threading.Lock()
 
 # ---------------- Database helpers ----------------
 
 
 def init_db() -> None:
-    """Create SQLite table for interesting images if it doesn't exist."""
-    # Ensure parent directory exists (extra safety, though we already did it above)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    """Create SQLite tables for interesting images (high + low) if they don't exist."""
     
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
+    
+    # High-res table
     cur.execute(
         """
-        CREATE TABLE IF NOT EXISTS images (
+        CREATE TABLE IF NOT EXISTS images_high (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             filename TEXT NOT NULL,
             created_at TEXT NOT NULL,
@@ -138,26 +146,46 @@ def init_db() -> None:
         )
         """
     )
+    
+    # Low-res table
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS images_low (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            results_json TEXT NOT NULL
+        )
+        """
+    )
+    
     conn.commit()
     conn.close()
     logger.info("Database initialized at %s", DB_PATH)
 
 
-def save_image_record(filename: str, results: Dict[str, Any]) -> None:
-    """Insert a new interesting image row."""
+def _save_image_record(table: str, filename: str, results: Dict[str, Any]) -> None:
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO images (filename, created_at, results_json) VALUES (?, ?, ?)",
+        f"INSERT INTO {table} (filename, created_at, results_json) VALUES (?, ?, ?)",
         (filename, datetime.utcnow().isoformat(), json.dumps(results)),
     )
     conn.commit()
     conn.close()
-    logger.info("Recorded interesting image in DB: %s", filename)
+    logger.info("Recorded interesting image in table %s: %s", table, filename)
 
 
-def get_latest_and_gallery(
-    limit: int = 30,
+def save_image_record_high(filename: str, results: Dict[str, Any]) -> None:
+    _save_image_record("images_high", filename, results)
+
+
+def save_image_record_low(filename: str, results: Dict[str, Any]) -> None:
+    _save_image_record("images_low", filename, results)
+
+
+def _get_latest_and_gallery_for_table(
+    table: str, limit: int = 30
 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Return (latest_interesting_image, gallery_list_of_recent_interesting_images).
@@ -166,7 +194,7 @@ def get_latest_and_gallery(
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, filename, created_at, results_json FROM images "
+        f"SELECT id, filename, created_at, results_json FROM {table} "
         "ORDER BY id DESC LIMIT ?",
         (limit,),
     )
@@ -186,26 +214,34 @@ def get_latest_and_gallery(
 
     latest: Optional[Dict[str, Any]] = gallery[0] if gallery else None
     return latest, gallery
+    
+
+def get_latest_and_gallery_high(limit: int = 30):
+    return _get_latest_and_gallery_for_table("images_high", limit)
+
+
+def get_latest_and_gallery_low(limit: int = 30):
+    return _get_latest_and_gallery_for_table("images_low", limit)
 
 
 # ---------------- Image generation & analysis ----------------
 
 
-def generate_true_random_image() -> Path:
+def generate_true_random_image(size: int, out_dir: Path, prefix: str) -> Path:
     """
-    Generate a 1000x1000 RGB image using bytes from /dev/urandom
+    Generate an RGB image of size (size x size) using bytes from /dev/urandom.
     (an OS-level cryptographically secure random source).
     """
-    num_bytes = IMAGE_WIDTH * IMAGE_HEIGHT * 3
+    num_bytes = size * size * 3
     with open("/dev/urandom", "rb") as f:
         data = f.read(num_bytes)
 
     arr = np.frombuffer(data, dtype=np.uint8)
-    arr = arr.reshape((IMAGE_HEIGHT, IMAGE_WIDTH, 3))
+    arr = arr.reshape((size, size, 3))
 
     img = Image.fromarray(arr, mode="RGB")
-    filename = f"random_{int(time.time() * 1000)}.png"
-    filepath = IMAGES_DIR / filename
+    filename = f"{prefix}{int(time.time() * 1000)}.png"
+    filepath = out_dir / filename
     img.save(filepath, format="PNG", compress_level=0)
     return filepath
 
@@ -381,34 +417,32 @@ def is_interesting(results: Dict[str, Any]) -> bool:
     return False
 
 
-# ---------------- Background worker ----------------
+# ---------------- Background workers ----------------
 
 
-def worker_loop() -> None:
+def worker_loop_high() -> None:
     """
-    Infinite loop that generates and analyzes images as fast as possible.
-    Saves only 'interesting' ones permanently, but always keeps the latest
-    generated image (even if uninteresting) available to the frontend.
-    Also logs FULL results for every image to stdout/stderr (Docker logs).
+    High-resolution worker: generates 640×640 images into images/high/,
+    runs all models, and stores interesting ones in the 'images' table.
     """
-    global latest_image_info, last_non_interesting_path
+    global latest_image_info_high, last_non_interesting_path_high
 
-    logger.info("Background worker started.")
+    logger.info("High-res background worker started.")
     while True:
         try:
-            path = generate_true_random_image()
+            path = generate_true_random_image(HIGH_IMAGE_SIZE, IMAGES_DIR_HIGH, "high")
             created_at = datetime.utcnow().isoformat()
             results = analyze_image(path)
             interesting = is_interesting(results)
 
-            # Log full result for debugging
             log_payload = {
+                "stream": "high",
                 "filename": path.name,
                 "created_at": created_at,
                 "interesting": interesting,
                 "results": results,
             }
-            logger.info("IMAGE_RESULT %s", json.dumps(log_payload))
+            logger.info("IMAGE_RESULT_HIGH %s", json.dumps(log_payload))
 
             info = {
                 "filename": path.name,
@@ -417,33 +451,84 @@ def worker_loop() -> None:
                 "interesting": interesting,
             }
 
-            with latest_lock:
-                latest_image_info = info
+            with latest_lock_high:
+                latest_image_info_high = info
 
             if interesting:
-                save_image_record(path.name, results)
-                logger.info("Saved interesting image: %s", path.name)
+                save_image_record_high(path.name, results)
+                logger.info("Saved high-res interesting image: %s", path.name)
             else:
-                # Keep only the most recent non-interesting image on disk
-                if last_non_interesting_path and last_non_interesting_path.exists():
+                if last_non_interesting_path_high and last_non_interesting_path_high.exists():
                     try:
-                        last_non_interesting_path.unlink()
-                        logger.debug(
-                            "Deleted previous non-interesting image: %s",
-                            last_non_interesting_path.name,
-                        )
+                        last_non_interesting_path_high.unlink()
                     except OSError as e:
                         logger.warning(
-                            "Failed to delete previous non-interesting image %s: %s",
-                            last_non_interesting_path,
+                            "Failed to delete previous high-res non-interesting image %s: %s",
+                            last_non_interesting_path_high,
                             e,
                         )
-                last_non_interesting_path = path
+                last_non_interesting_path_high = path
 
             if SLEEP_BETWEEN_IMAGES > 0:
                 time.sleep(SLEEP_BETWEEN_IMAGES)
         except Exception as e:
-            logger.exception("Worker error: %s", e)
+            logger.exception("High-res worker error: %s", e)
+            time.sleep(1.0)
+
+
+def worker_loop_low() -> None:
+    """
+    Low-resolution worker: generates 64×64 images into images/low/,
+    runs the same models, and stores interesting ones in 'images_low'.
+    """
+    global latest_image_info_low, last_non_interesting_path_low
+
+    logger.info("Low-res background worker started.")
+    while True:
+        try:
+            path = generate_true_random_image(LOW_IMAGE_SIZE, IMAGES_DIR_LOW, "low")
+            created_at = datetime.utcnow().isoformat()
+            results = analyze_image(path)
+            interesting = is_interesting(results)
+
+            log_payload = {
+                "stream": "low",
+                "filename": path.name,
+                "created_at": created_at,
+                "interesting": interesting,
+                "results": results,
+            }
+            logger.info("IMAGE_RESULT_LOW %s", json.dumps(log_payload))
+
+            info = {
+                "filename": path.name,
+                "created_at": created_at,
+                "results": results,
+                "interesting": interesting,
+            }
+
+            with latest_lock_low:
+                latest_image_info_low = info
+
+            if interesting:
+                save_image_record_low(path.name, results)
+                logger.info("Saved low-res interesting image: %s", path.name)
+            else:
+                if last_non_interesting_path_low and last_non_interesting_path_low.exists():
+                    try:
+                        last_non_interesting_path_low.unlink()
+                    except OSError as e:
+                        logger.warning(
+                            "Failed to delete previous low-res non-interesting image %s: %s",
+                            last_non_interesting_path_low,
+                            e,
+                        )
+                last_non_interesting_path_low = path
+
+            if SLEEP_BETWEEN_IMAGES > 0:
+                time.sleep(SLEEP_BETWEEN_IMAGES)
+        except Exception as e:
+            logger.exception("Low-res worker error: %s", e)
             time.sleep(1.0)
 
 
@@ -452,25 +537,42 @@ def worker_loop() -> None:
 
 @app.route("/")
 def index():
-    """Serve the main page."""
+    """Serve the high-res main page."""
     return render_template("index.html")
 
 
-@app.route("/api/state")
+@app.route("/lowres")
+def lowres():
+    """Serve the low-res page."""
+    return render_template("lowres.html")
+
+
+@app.route("/api/state/high")
 def api_state():
     """
-    JSON API consumed by the frontend.
-    Returns:
-      {
-        "latest_interesting": { id, filename, created_at, results } | null,
-        "gallery": [ ... ],
-        "latest_generated": { filename, created_at, results, interesting } | null
-      }
+    High-res JSON API consumed by main.js.
     """
-    latest_interesting, gallery = get_latest_and_gallery()
+    latest_interesting, gallery = get_latest_and_gallery_high()
+    with latest_lock_high:
+        latest_generated = latest_image_info_high
 
-    with latest_lock:
-        latest_generated = latest_image_info
+    return jsonify(
+        {
+            "latest_interesting": latest_interesting,
+            "gallery": gallery,
+            "latest_generated": latest_generated,
+        }
+    )
+
+
+@app.route("/api/state/low")
+def api_state_low():
+    """
+    Low-res JSON API consumed by low.js.
+    """
+    latest_interesting, gallery = get_latest_and_gallery_low()
+    with latest_lock_low:
+        latest_generated = latest_image_info_low
 
     return jsonify(
         {
@@ -482,20 +584,26 @@ def api_state():
 
 
 @app.route("/images/<path:filename>")
-def serve_image(filename: str):
-    """Serve saved images from the images/ folder."""
-    return send_from_directory(IMAGES_DIR, filename)
+def serve_image_high(filename: str):
+    """Serve high-res images from images/high/."""
+    return send_from_directory(IMAGES_DIR_HIGH, filename)
 
 
-def start_worker_thread() -> None:
-    """Start the background worker in a daemon thread."""
-    t = threading.Thread(target=worker_loop, daemon=True)
-    t.start()
+@app.route("/images_low/<path:filename>")
+def serve_image_low(filename: str):
+    """Serve low-res images from images/low/."""
+    return send_from_directory(IMAGES_DIR_LOW, filename)
+
+
+def start_worker_threads() -> None:
+    """Start both background workers in daemon threads."""
+    threading.Thread(target=worker_loop_high, daemon=True).start()
+    threading.Thread(target=worker_loop_low, daemon=True).start()
 
 
 # ---------------- Entrypoint ----------------
 
 if __name__ == "__main__":
     init_db()
-    start_worker_thread()
+    start_worker_threads()
     app.run(host="0.0.0.0", port=8000, debug=False)

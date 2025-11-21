@@ -1,4 +1,4 @@
-const STATE_ENDPOINT = "/api/state";
+const STATE_ENDPOINT = "/api/state/high";
 const IMAGE_BASE = "/images/";
 
 // Keep in sync with the backend detector model names
