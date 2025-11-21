@@ -1,7 +1,5 @@
 flask
 numpy
 Pillow
-torch
-torchvision
 ultralytics
 opencv-python-headless

@@ -1,8 +1,8 @@
-FROM python:3.11-slim
+FROM pytorch/pytorch:2.9.1-cuda13.0-cudnn9-runtime
 
 WORKDIR /app
 
-# System deps: OpenCV + Pillow + friends
+# System deps for OpenCV, Pillow, etc.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \

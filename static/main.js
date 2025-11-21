@@ -1,6 +1,14 @@
 const STATE_ENDPOINT = "/api/state";
 const IMAGE_BASE = "/images/";
 
+// Keep in sync with the backend detector model names
+const DETECTOR_MODELS = new Set([
+  "yolo11x",
+  "fasterrcnn_resnet50_fpn",
+  "retinanet_resnet50_fpn",
+]);
+
+
 async function fetchState() {
     try {
         const res = await fetch(STATE_ENDPOINT, { cache: "no-store" });
@@ -90,16 +98,21 @@ function renderInteresting(item) {
 
 function setInteresting(item) {
     const imgEl = document.getElementById("interesting-image");
+    imgEl.onload = () => {
+        // once the main image is loaded, we can crop from it
+        renderPredictions("interesting-predictions", item.results, imgEl, true);
+        renderOverlays("interesting-overlays", item.results);
+    };
     imgEl.src = IMAGE_BASE + encodeURIComponent(item.filename);
 
-    document.getElementById("interesting-title").textContent = item.filename;
-    const date = new Date(item.created_at + "Z");
-    document.getElementById("interesting-meta").textContent =
-        `Saved ${date.toLocaleString()}`;
+    const titleEl = document.getElementById("interesting-title");
+    titleEl.textContent = item.filename;
 
-    renderPredictions("interesting-predictions", item.results);
-    renderOverlays("interesting-overlays", item.results);
+    const metaEl = document.getElementById("interesting-meta");
+    const date = new Date(item.created_at + "Z");
+    metaEl.textContent = `Saved ${date.toLocaleString()}`;
 }
+
 
 function renderLatest(item) {
     const imgEl = document.getElementById("latest-image");
@@ -124,12 +137,12 @@ function renderLatest(item) {
     renderOverlays("latest-overlays", item.results);
 }
 
-function renderPredictions(containerId, results) {
+function renderPredictions(containerId, results, imageEl = null, withCrops = false) {
     const container = document.getElementById(containerId);
     container.innerHTML = "";
     if (!results) return;
 
-    Object.entries(results).forEach(([modelName, detections]) => {
+    Object.entries(results).forEach(([modelName, preds]) => {
         const block = document.createElement("div");
         block.className = "prediction-block";
 
@@ -140,15 +153,32 @@ function renderPredictions(containerId, results) {
         const ul = document.createElement("ul");
         ul.className = "prediction-list";
 
-        if (!detections || detections.length === 0) {
+        if (!preds || preds.length === 0) {
             const li = document.createElement("li");
             li.textContent = "No strong detections";
             ul.appendChild(li);
         } else {
-            detections.forEach((det) => {
+            preds.forEach((pred) => {
                 const li = document.createElement("li");
-                const scorePct = (det.score * 100).toFixed(2);
-                li.textContent = `${det.label} · ${scorePct}%`;
+
+                // If this is a detector prediction and we want crops, add a thumbnail
+                if (
+                    withCrops &&
+                    imageEl &&
+                    DETECTOR_MODELS.has(modelName) &&
+                    pred.box
+                ) {
+                    const thumb = createCropThumb(imageEl, pred.box);
+                    if (thumb) {
+                        li.appendChild(thumb);
+                    }
+                }
+
+                const labelSpan = document.createElement("span");
+                const scorePct = (pred.score * 100).toFixed(2);
+                labelSpan.textContent = `${pred.label} · ${scorePct}%`;
+                li.appendChild(labelSpan);
+
                 ul.appendChild(li);
             });
         }
@@ -156,6 +186,51 @@ function renderPredictions(containerId, results) {
         block.appendChild(ul);
         container.appendChild(block);
     });
+}
+
+function createCropThumb(imageEl, box) {
+    const nw = imageEl.naturalWidth;
+    const nh = imageEl.naturalHeight;
+    if (!nw || !nh) return null;
+
+    const x = box.x_min * nw;
+    const y = box.y_min * nh;
+    const w = (box.x_max - box.x_min) * nw;
+    const h = (box.y_max - box.y_min) * nh;
+
+    if (w <= 1 || h <= 1) return null; // skip tiny boxes
+
+    const maxSide = 64;
+    const scale = Math.min(maxSide / w, maxSide / h, 1);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(8, Math.round(w * scale));
+    canvas.height = Math.max(8, Math.round(h * scale));
+
+    const ctx = canvas.getContext("2d");
+    // IMPORTANT: disable smoothing so we keep raw pixels
+    ctx.imageSmoothingEnabled = false;
+    ctx.mozImageSmoothingEnabled = false;
+    ctx.webkitImageSmoothingEnabled = false;
+    ctx.msImageSmoothingEnabled = false;
+    ctx.drawImage(
+        imageEl,
+        x,
+        y,
+        w,
+        h,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+    );
+
+    const img = document.createElement("img");
+    img.src = canvas.toDataURL("image/png");
+    img.alt = "detected patch";
+    img.className = "det-thumb";
+
+    return img;
 }
 
 function clearOverlays(containerId) {
@@ -197,6 +272,7 @@ function renderOverlays(containerId, results) {
         });
     });
 }
+
 
 window.addEventListener("DOMContentLoaded", () => {
     fetchState();

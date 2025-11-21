@@ -6,7 +6,7 @@ services:
       - "8000:8000"
     volumes:
       # Persist interesting images
-      - ./images:/app/images
+      - ./images:/app/images 
       # Persist SQLite database directory (data/data.db inside)
       - ./data:/app/data
       # Persist model + torch caches so weights aren't re-downloaded each time
