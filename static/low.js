@@ -2,11 +2,7 @@ const STATE_ENDPOINT = "/api/state/low";
 const IMAGE_BASE = "/images_low/";
 
 // Keep in sync with the backend detector model names
-const DETECTOR_MODELS = new Set([
-  "yolo11x",
-  "fasterrcnn_resnet50_fpn",
-  "retinanet_resnet50_fpn",
-]);
+const DETECTOR_MODELS = new Set(["yolo11x"]);
 
 async function fetchState() {
     try {

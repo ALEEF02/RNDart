@@ -16,6 +16,8 @@ from torchvision.models import (
     ConvNeXt_Base_Weights,
     maxvit_t,
     MaxVit_T_Weights,
+    resnet18,
+    ResNet18_Weights,
 )
 from torchvision.models.detection import (
     fasterrcnn_resnet50_fpn,
@@ -35,11 +37,11 @@ logger = logging.getLogger(__name__)
 # ---------------- Configuration ----------------
 
 HIGH_IMAGE_SIZE = 640
-LOW_IMAGE_SIZE = 64  # low-res stream
+LOW_IMAGE_SIZE = 56  # low-res stream
 
 # Threshold at which we say "this image is interesting"
-DETECTOR_INTERESTING_THRESHOLD = 0.50
-CLASSIFICATION_INTERESTING_THRESHOLD = 0.9
+DETECTOR_INTERESTING_THRESHOLD = 0.001
+CLASSIFICATION_INTERESTING_THRESHOLD = 0.3
 
 # Minimum score for a detection to show up in the UI (bounding boxes)
 DETECTION_SCORE_MIN = 0.0003
@@ -69,7 +71,11 @@ DB_PATH = DATA_DIR / "data.db"
 SLEEP_BETWEEN_IMAGES = 1.0
 
 # These are the models treated as DETECTORS for "interesting" logic
-DETECTOR_MODEL_NAMES = {"yolo11x", "fasterrcnn_resnet50_fpn"}
+DETECTOR_MODEL_NAMES = {
+    "yolo11x",
+    "fasterrcnn_resnet50_fpn",
+    "retinanet_resnet50_fpn"
+}
 
 app = Flask(__name__)
 
@@ -100,7 +106,14 @@ mv_model = maxvit_t(weights=mv_weights).to(device).eval()
 mv_transform = mv_weights.transforms()
 mv_categories: List[str] = mv_weights.meta["categories"]
 
-CLASSIFIERS = {
+# --- Low-res classifier: Tiny-ImageNet style (ResNet18, ImageNet-pretrained) ---
+
+ti_weights = ResNet18_Weights.IMAGENET1K_V1
+ti_model = resnet18(weights=ti_weights).to(device).eval()
+ti_transform = ti_weights.transforms()  # will upscale 64×64 → 224×224 etc.
+ti_categories: List[str] = ti_weights.meta["categories"]
+
+CLASSIFIERS_HIGH = {
     "convnext_base": {
         "model": cn_model,
         "transform": cn_transform,
@@ -111,6 +124,16 @@ CLASSIFIERS = {
         "transform": mv_transform,
         "labels": mv_categories,
     },
+}
+
+# Low-res classifiers: only this one will appear
+CLASSIFIERS_LOW: Dict[str, Dict[str, Any]] = {
+    # Using ResNet18 in the same configuration people use for Tiny-ImageNet
+    "tiny_imagenet": {
+        "model": ti_model,
+        "transform": ti_transform,
+        "labels": ti_categories,
+    }
 }
 
 to_tensor = transforms.ToTensor()
@@ -240,7 +263,7 @@ def generate_true_random_image(size: int, out_dir: Path, prefix: str) -> Path:
     arr = arr.reshape((size, size, 3))
 
     img = Image.fromarray(arr, mode="RGB")
-    filename = f"{prefix}{int(time.time() * 1000)}.png"
+    filename = f"{prefix}_{int(time.time() * 1000)}.png"
     filepath = out_dir / filename
     img.save(filepath, format="PNG", compress_level=0)
     return filepath
@@ -330,17 +353,12 @@ def extract_frcnn_detections(
     return detections
 
 
-def classify_image(img: Image.Image) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    Run all classification models on the given PIL image and return:
-    {
-      "convnext_base": [ {label, score}, ... ],
-      "maxvit_t": [ {label, score}, ... ],
-    }
-    """
+def classify_with_models(
+    img: Image.Image, classifiers: Dict[str, Dict[str, Any]]
+) -> Dict[str, List[Dict[str, Any]]]:
     results: Dict[str, List[Dict[str, Any]]] = {}
 
-    for name, cfg in CLASSIFIERS.items():
+    for name, cfg in classifiers.items():
         model = cfg["model"]
         transform = cfg["transform"]
         labels = cfg["labels"]
@@ -365,7 +383,7 @@ def classify_image(img: Image.Image) -> Dict[str, List[Dict[str, Any]]]:
     return results
 
 
-def analyze_image(path: Path) -> Dict[str, Any]:
+def analyze_image_high(path: Path) -> Dict[str, Any]:
     """
     Run detection and classification on the image, returning:
     {
@@ -387,7 +405,34 @@ def analyze_image(path: Path) -> Dict[str, Any]:
         "fasterrcnn_resnet50_fpn": extract_frcnn_detections(fr_out, width, height),
     }
 
-    classifier_results = classify_image(img)
+    classifier_results = classify_with_models(img, CLASSIFIERS_HIGH)
+
+    combined: Dict[str, Any] = {}
+    combined.update(detector_results)
+    combined.update(classifier_results)
+    return combined
+    
+def analyze_image_low(path: Path) -> Dict[str, Any]:
+    """
+    Run detection and classification on the image, returning:
+    {
+      "yolo11x": [...detections with boxes...],
+      "fasterrcnn_resnet50_fpn": [...detections with boxes...],
+      "convnext_base": [...top-3 classes...],
+      "maxvit_t": [...top-3 classes...]
+    }
+    """
+    img = Image.open(path).convert("RGB")
+    width, height = img.size
+
+    with torch.no_grad():
+        yolo_result = yolo_model(img, verbose=False)[0]
+
+    detector_results = {
+        "yolo11x": extract_yolo_detections(yolo_result),
+    }
+    
+    classifier_results = classify_with_models(img, CLASSIFIERS_LOW)
 
     combined: Dict[str, Any] = {}
     combined.update(detector_results)
@@ -432,7 +477,7 @@ def worker_loop_high() -> None:
         try:
             path = generate_true_random_image(HIGH_IMAGE_SIZE, IMAGES_DIR_HIGH, "high")
             created_at = datetime.utcnow().isoformat()
-            results = analyze_image(path)
+            results = analyze_image_high(path)
             interesting = is_interesting(results)
 
             log_payload = {
@@ -488,7 +533,7 @@ def worker_loop_low() -> None:
         try:
             path = generate_true_random_image(LOW_IMAGE_SIZE, IMAGES_DIR_LOW, "low")
             created_at = datetime.utcnow().isoformat()
-            results = analyze_image(path)
+            results = analyze_image_low(path)
             interesting = is_interesting(results)
 
             log_payload = {

@@ -92,11 +92,22 @@ body {
     max-width: 100%;
 }
 
+.lowres .image-layer {
+    width: 100%;          /* fill container horizontally */
+}
+
 .image-layer img {
     display: block;
     max-width: 100%;
     height: auto;
     border-radius: 0.5rem;
+}
+
+.lowres .image-layer img {
+    width: 100%;          /* fill container horizontally */
+    image-rendering: pixelated;      /* most browsers */
+    image-rendering: crisp-edges;    /* fallback */
+    image-rendering: -moz-crisp-edges;
 }
 
 .image-overlays {
